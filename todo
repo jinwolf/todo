@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""A backlog in the terminal.
+
+    todo /add I have to close this ticket a, b, c by EOD
+    todo
+    todo /search ticket
+    todo /update 1 close tickets a and b by EOD
+    todo /done 1
+
+Items live in ~/.todo/backlog.json. Set TODO_FILE to use another file.
+Commands accept a leading slash or not: todo /add and todo add are the same.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+USAGE = """\
+todo — a backlog in the terminal
+
+  todo                         list open items
+  todo /add <text>             add an item
+  todo /list [open|done|all]   list items
+  todo /search <text>          find items
+  todo /update <id> <text>     change an item's text
+  todo /done <id> [id...]      mark done
+  todo /undo <id> [id...]      mark open again
+  todo /rm <id> [id...]        remove items
+
+  todo /add I have to close this ticket a, b, c by EOD
+  todo /search ticket
+  todo /update 1 close tickets a and b by EOD
+
+Items are stored in ~/.todo/backlog.json
+Override the file with TODO_FILE.
+"""
+
+COMMANDS = {
+    "add": "add",
+    "list": "list",
+    "ls": "list",
+    "search": "search",
+    "update": "update",
+    "done": "done",
+    "undo": "undo",
+    "rm": "rm",
+    "remove": "rm",
+    "help": "help",
+}
+
+LIST_FILTERS = ("open", "done", "all")
+
+
+def die(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def data_path() -> Path:
+    override = os.environ.get("TODO_FILE")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".todo" / "backlog.json"
+
+
+def now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def dim(text: str) -> str:
+    if sys.stdout.isatty():
+        return f"\033[2m{text}\033[0m"
+    return text
+
+
+def load(path: Path) -> dict:
+    if not path.exists():
+        return {"items": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        die(f"could not read {path}: {exc}")
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        die(f"could not read {path}: expected {{\"items\": [...]}}")
+    seen: set[int] = set()
+    for item in data["items"]:
+        if not isinstance(item, dict):
+            die(f"could not read {path}: an item is not an object")
+        item_id = item.get("id")
+        if not isinstance(item_id, int) or isinstance(item_id, bool) or item_id < 1:
+            die(f"could not read {path}: bad id {item_id!r}")
+        if item_id in seen:
+            die(f"could not read {path}: duplicate id {item_id}")
+        seen.add(item_id)
+        if not isinstance(item.get("text"), str):
+            die(f"could not read {path}: item {item_id} has no text")
+        if item.get("status") not in ("open", "done"):
+            die(f"could not read {path}: item {item_id} has a bad status")
+    return data
+
+
+def save(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def mutate(fn) -> None:
+    """Read-modify-write under an exclusive lock.
+
+    Writers lock so two `todo /add` processes can't drop each other's item.
+    The replace is atomic, so a reader sees the old file or the new one.
+    """
+    path = data_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with lock_path.open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        data = load(path)
+        fn(data)
+        save(path, data)
+
+
+def read_only(fn):
+    return fn(load(data_path()))
+
+
+def text_from(args: list[str]) -> str:
+    text = " ".join(args).strip()
+    if text:
+        return text
+    if not sys.stdin.isatty():
+        return " ".join(sys.stdin.read().split())
+    return ""
+
+
+def parse_ids(args: list[str]) -> list[int]:
+    if not args:
+        die("missing id")
+    ids: list[int] = []
+    for arg in args:
+        if not arg.isdigit() or int(arg) < 1:
+            die(f"not an id: {arg}")
+        ids.append(int(arg))
+    if len(set(ids)) != len(ids):
+        die("duplicate id")
+    return ids
+
+
+def require(data: dict, ids: list[int]) -> list[dict]:
+    by_id = {item["id"]: item for item in data["items"]}
+    missing = [item_id for item_id in ids if item_id not in by_id]
+    if missing:
+        listed = ", ".join(str(item_id) for item_id in missing)
+        die(f"no such item: {listed}")
+    return [by_id[item_id] for item_id in ids]
+
+
+def ack(verb: str, item: dict) -> None:
+    print(f"{verb} {item['id']}  {item['text']}")
+
+
+def print_items(items: list[dict], show_status: bool) -> None:
+    width = max(len(str(item["id"])) for item in items)
+    for item in items:
+        ident = f"{item['id']:>{width}}"
+        if show_status:
+            line = f"{ident}  {item['status']:<4}  {item['text']}"
+        else:
+            line = f"{dim(ident)}  {item['text']}"
+        if item["status"] == "done":
+            line = dim(line)
+        print(line)
+
+
+def cmd_add(args: list[str]) -> None:
+    text = text_from(args)
+    if not text:
+        die("missing text")
+
+    def apply(data: dict) -> None:
+        item_id = max((item["id"] for item in data["items"]), default=0) + 1
+        stamp = now()
+        item = {
+            "id": item_id,
+            "text": text,
+            "status": "open",
+            "created": stamp,
+            "updated": stamp,
+        }
+        data["items"].append(item)
+        ack("added", item)
+
+    mutate(apply)
+
+
+def cmd_list(args: list[str]) -> None:
+    if len(args) > 1:
+        die("usage: todo /list [open|done|all]")
+    which = args[0] if args else "open"
+    if which not in LIST_FILTERS:
+        die("usage: todo /list [open|done|all]")
+
+    def show(data: dict) -> None:
+        items = data["items"]
+        if which != "all":
+            items = [item for item in items if item["status"] == which]
+        items = sorted(items, key=lambda item: item["id"])
+        if not items:
+            empty = {
+                "open": "backlog is empty",
+                "done": "no done items",
+                "all": "backlog is empty",
+            }[which]
+            print(empty, file=sys.stderr)
+            return
+        print_items(items, show_status=which == "all")
+
+    read_only(show)
+
+
+def cmd_search(args: list[str]) -> None:
+    query = " ".join(args).strip()
+    if not query:
+        die("missing search text")
+    needle = query.casefold()
+
+    def show(data: dict) -> None:
+        items = [
+            item
+            for item in sorted(data["items"], key=lambda item: item["id"])
+            if needle in item["text"].casefold()
+        ]
+        if not items:
+            print("no matches", file=sys.stderr)
+            return
+        print_items(items, show_status=True)
+
+    read_only(show)
+
+
+def cmd_update(args: list[str]) -> None:
+    if not args:
+        die("usage: todo /update <id> <text>")
+    item_id = parse_ids(args[:1])[0]
+    text = text_from(args[1:])
+    if not text:
+        die("missing text")
+
+    def apply(data: dict) -> None:
+        item = require(data, [item_id])[0]
+        item["text"] = text
+        item["updated"] = now()
+        ack("updated", item)
+
+    mutate(apply)
+
+
+def set_status(args: list[str], status: str, verb: str) -> None:
+    ids = parse_ids(args)
+
+    def apply(data: dict) -> None:
+        for item in require(data, ids):
+            item["status"] = status
+            item["updated"] = now()
+            ack(verb, item)
+
+    mutate(apply)
+
+
+def cmd_done(args: list[str]) -> None:
+    set_status(args, "done", "done")
+
+
+def cmd_undo(args: list[str]) -> None:
+    set_status(args, "open", "open")
+
+
+def cmd_rm(args: list[str]) -> None:
+    ids = parse_ids(args)
+
+    def apply(data: dict) -> None:
+        items = require(data, ids)
+        removing = {item["id"] for item in items}
+        data["items"] = [item for item in data["items"] if item["id"] not in removing]
+        for item in items:
+            ack("removed", item)
+
+    mutate(apply)
+
+
+def cmd_help(_args: list[str]) -> None:
+    print(USAGE, end="")
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        cmd_list([])
+        return 0
+    token = argv[0]
+    if token in ("-h", "--help"):
+        cmd_help([])
+        return 0
+    name = token[1:] if token.startswith("/") else token
+    command = COMMANDS.get(name.lower())
+    if command is None:
+        print(f"unknown command: {token}", file=sys.stderr)
+        print("run todo /help", file=sys.stderr)
+        return 1
+    {
+        "add": cmd_add,
+        "list": cmd_list,
+        "search": cmd_search,
+        "update": cmd_update,
+        "done": cmd_done,
+        "undo": cmd_undo,
+        "rm": cmd_rm,
+        "help": cmd_help,
+    }[command](argv[1:])
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        raise SystemExit(0)
